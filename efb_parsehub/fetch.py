@@ -238,7 +238,7 @@ def ffmpeg(source: Path, target: Path, *options: str) -> bool:
     return subprocess.run(command, check=False, stderr=subprocess.DEVNULL).returncode == 0 and target.stat().st_size > 0
 
 
-def entry(kind: str, path: Path, width: int = 0, height: int = 0, duration: int = 0) -> File:
+def entry(kind: str, path: Path, width: int = 0, height: int = 0, duration: float = 0) -> File:
     # Some platforms give fractions of a second, which Telegram refuses.
     return File(kind=kind, path=str(path), size=path.stat().st_size, width=width, height=height,
                 duration=round(duration))
@@ -286,13 +286,19 @@ def picture(path: Path) -> list[File]:
     return [entry("photo", path, *image.size)]
 
 
-def video(path: Path, width: int, height: int, duration: int, kind: str = "video") -> list[File]:
+def video(path: Path, width: int, height: int, duration: float, kind: str = "video") -> list[File]:
     """The video in an MP4 container, which Telegram plays; the streams are copied."""
     if path.suffix.lower() != ".mp4":
         remuxed = path.with_name(f"{path.stem}-r.mp4")
         if ffmpeg(path, remuxed, "-c", "copy", "-movflags", "+faststart"):
             path = remuxed
-    return [entry(kind, path, width, height, duration)]
+    # The file knows its length; ParseHub leaves it out for some videos and gives milliseconds for Douyin's.
+    command = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+               "stream=width,height:format=duration", "-of", "default=noprint_wrappers=1", str(path)]
+    lines = subprocess.run(command, check=False, capture_output=True, text=True).stdout.split()
+    found = {name: float(value) for name, _, value in (line.partition("=") for line in lines) if value != "N/A"}
+    return [entry(kind, path, width or int(found.get("width", 0)), height or int(found.get("height", 0)),
+                  found.get("duration", duration))]
 
 
 def prepare(downloaded: AnyMediaFile) -> list[File]:
