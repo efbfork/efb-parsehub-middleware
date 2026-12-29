@@ -12,17 +12,20 @@ given: the message as blocks of Telegram's rich HTML, and the files these blocks
 from __future__ import annotations
 
 import asyncio
+import copy
 import html
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, TypeVar, cast
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from bs4.element import PageElement, Tag
@@ -31,6 +34,7 @@ if TYPE_CHECKING:
 
 class Request(TypedDict, total=False):
     url: str
+    platform: str  # the id of the platform it was taken for, whose cookie and proxy these are
     dir: str
     limit: int  # bytes; the largest file that can be uploaded
     cookie: str
@@ -47,12 +51,14 @@ class File(TypedDict):
 
 
 # A block is HTML, or the index of a file in ``files``. ``fold`` are the first and last+1 block of a long article.
+# ``failed`` names the kind of error for each file that could not be had.
 class Result(TypedDict):
     title: str
     url: str
     blocks: list[str | int]
     fold: tuple[int, int] | None
     files: list[File]
+    failed: list[str]
 
 
 LONG_TEXT, LONG_LINES = 500, 10  # a longer text is folded
@@ -64,10 +70,68 @@ MAX_PHOTO, MAX_SIDES, MAX_RATIO = 10 * 1024 * 1024, 10000, 20
 MIN_GIF = 10 * 1024  # Telegram refuses a message that shows a smaller GIF as an animation
 # So a long screenshot is cut into pieces, to stay readable.
 LONG_PICTURE_RATIO, LONG_PICTURE_HEIGHT, OVERLAP = 5, 2560, 100
+# A picture is decoded at 4 bytes a pixel, and converting holds several copies: one with more pixels could take all the
+# memory, and the service with it, so it goes as a file.
+MAX_PIXELS = 200_000_000
+NOT_HAD = "文件下载失败"
+# Downloads of one file before the post goes without it. Each is already up to four requests by ParseHub's own retries,
+# and from kr_arm Xiaohongshu's picture server has broken all of them for a file that came a moment later.
+ATTEMPTS = 3
+T = TypeVar("T")
+# ParseHub's patterns mostly ask for a platform's name anywhere in an address, and what it then requests gets that
+# platform's cookie. So the host has to be the platform's own: one of these names, or under one.
+DOMAINS = {
+    "bangumi": ("bgm.tv", "bangumi.tv", "chii.in"),
+    "bilibili": ("bilibili.com", "bilibili.tv", "b23.tv", "bili2233.cn"),
+    "coolapk": ("coolapk.com",),
+    "douban": ("douban.com", "douc.cc"),
+    "douyin": ("douyin.com", "iesdouyin.com"),
+    "facebook": ("facebook.com",),
+    "instagram": ("instagram.com",),
+    "jandan": ("jandan.net",),
+    "kuaishou": ("kuaishou.com", "chenzhongtech.com"),
+    "medium": ("medium.com",),
+    "pipix": ("pipix.com",),
+    "snapchat": ("snapchat.com",),
+    "threads": ("threads.com",),
+    "tieba": ("tieba.baidu.com",),
+    "tiktok": ("tiktok.com",),
+    "toutiao": ("toutiao.com",),
+    # ParseHub asks x.com for a link of the last three, never them.
+    "twitter": ("x.com", "twitter.com", "fixupx.com", "fxtwitter.com", "vxtwitter.com"),
+    "weibo": ("weibo.com", "weibo.cn"),
+    "weixin": ("mp.weixin.qq.com",),
+    "weixin_channels": ("weixin.qq.com",),
+    "xhs": ("xiaohongshu.com", "xhslink.com", "xhslink.cn", "rednote.com"),
+    "xiaoheihe": ("xiaoheihe.cn",),
+    "youtube": ("youtube.com", "youtu.be"),
+    "zhihu": ("zhihu.com",),
+    "zuiyou": ("xiaochuankeji.cn", "izuiyou.com"),
+}
 
 
 class TooLarge(BaseException):
-    """Raised through ParseHub's download, which retries every Exception, once the size of the file is known."""
+    """A file over the upload limit, with its size where the server says it, else 0. Not an Exception, so that it gets
+    through ParseHub's download, which retries those."""
+
+
+class OtherHost(Exception):
+    """ParseHub would take the link for another platform, or ask a host that is not the platform's."""
+
+
+def own_host(url: str, domains: tuple[str, ...]) -> bool:
+    """Whether the link goes to one of these domains or to a host under one."""
+    if not re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", url):
+        url = f"https://{url}"
+    try:
+        address = urlsplit(url).netloc
+    except ValueError:
+        return False
+    # Only a name and a port: HTTP libraries disagree about where the host ends once there is an @ or a backslash.
+    if not (found := re.fullmatch(r"([A-Za-z0-9.-]+)(?::[0-9]+)?", address)):
+        return False
+    host = found[1].lower().rstrip(".")
+    return any(host == domain or host.endswith(f".{domain}") for domain in domains)
 
 
 def escape(text: str) -> str:
@@ -91,6 +155,11 @@ def chunks(text: str) -> Iterator[str]:
 
 def is_long(text: str) -> bool:
     return len(text) > LONG_TEXT or text.count("\n") >= LONG_LINES
+
+
+def html_bytes(block: str) -> int:
+    """The size of a block in the HTML that ETM sends, which writes a line break as <br/>."""
+    return len(block.encode()) + 4 * block.count("\n")
 
 
 def text_blocks(text: str) -> list[str]:
@@ -194,7 +263,7 @@ def article_blocks(source: str, refs: dict[str, int]) -> list[str | int]:
     out: list[str | int] = []
     for node in soup.children:
         for block in article.blocks(node):
-            if isinstance(block, str) and len(block.encode()) > MAX_BLOCK:  # one huge element: keep its words
+            if isinstance(block, str) and html_bytes(block) > MAX_BLOCK:  # one huge element: keep its words
                 out.extend(text_blocks(BeautifulSoup(block.replace("<br>", "\n"), "html.parser").get_text()))
             else:
                 out.append(block)
@@ -251,13 +320,16 @@ def picture(path: Path) -> list[File]:
     Image.MAX_IMAGE_PIXELS = None  # long screenshots are larger than Pillow's guard against hostile files
     try:
         image = Image.open(path)
-        image.load()
+        if image.width * image.height <= MAX_PIXELS:
+            image.load()
     except (OSError, SyntaxError, ValueError):
         converted = path.with_name(f"{path.stem}-c.jpg")
         if not ffmpeg(path, converted, "-frames:v", "1"):
             return [entry("document", path)]
         path, image = converted, Image.open(converted)
     width, height = image.size
+    if width * height > MAX_PIXELS:
+        return [entry("document", path, width, height)]
     if image.format == "GIF" and getattr(image, "is_animated", False):
         return [entry("animation" if path.stat().st_size >= MIN_GIF else "document", path, width, height)]
     if max(width, height) > MAX_RATIO * min(width, height):
@@ -322,36 +394,80 @@ def prepare(downloaded: AnyMediaFile) -> list[File]:
 
 
 def too_large(size: int, limit: int) -> str:
-    return f"文件太大，发不到 Telegram（{size / 1024 / 1024:.0f} MB，上限 {limit // 1024 // 1024} MB）"
+    known = f"{size / 1024 / 1024:.0f} MB，" if size else ""
+    return f"文件太大，发不到 Telegram（{known}上限 {limit // 1024 // 1024} MB）"
 
 
-async def cover(ref: AnyMediaRef, directory: Path, proxy: str | None) -> list[File]:
+def sizes(directory: Path) -> list[tuple[str, int]]:
+    """The files under the folder and their sizes. One that is renamed or removed meanwhile is left out."""
+    found: list[tuple[str, int]] = []
+    for folder, _, names in os.walk(directory):
+        for name in names:
+            path = os.path.join(folder, name)
+            try:
+                found.append((path, os.stat(path).st_size))
+            except FileNotFoundError:
+                pass
+    return sorted(found)
+
+
+async def within(download: Awaitable[T], directory: Path, limit: int) -> T:
+    """``download``, given up as soon as a file under ``directory`` is over the limit. ParseHub counts no bytes for
+    yt-dlp's files, and a response need not say its length."""
+    task = asyncio.ensure_future(download)
+    while not (await asyncio.wait([task], timeout=1))[0]:
+        if any(size > limit for _, size in sizes(directory)):
+            task.cancel()  # ParseHub ends its yt-dlp on this
+            await asyncio.wait([task])
+            raise TooLarge(0)
+    return task.result()
+
+
+async def cover(ref: AnyMediaRef, target: Path, proxy: str | None) -> list[File]:
     """The still picture of a video that cannot be sent; none if there is none or it cannot be had."""
-    from parsehub.errors import DownloadError
     from parsehub.utils.downloader import download
 
     if not ref.thumb_url:
         return []
     try:
-        path = await download(ref.thumb_url, directory / "cover.jpg", proxy=proxy)
-    except DownloadError:
+        return picture(Path(await download(ref.thumb_url, target, proxy=proxy)))
+    except Exception:  # noqa: BLE001 - the note stands without it
         return []
-    return picture(Path(path))
+
+
+def patch_bilibili() -> None:
+    """Bilibili answers for a video with 412 to a client without the buvid cookies, which ParseHub 2.4.15 does not send."""
+    from parsehub.provider_api.bilibili import BiliAPI
+
+    info = BiliAPI.get_video_info
+
+    async def with_buvid(api: BiliAPI, url: str) -> object:
+        b3, b4 = await api.get_buvid()
+        api._get_client().cookies.update({"buvid3": b3, "buvid4": b4})
+        return await info(api, url)
+
+    setattr(BiliAPI, "get_video_info", with_buvid)  # noqa: B010 - the method is replaced on purpose
 
 
 async def fetch(request: Request) -> Result:
     import httpx
     from parsehub import ParseHub
-    from parsehub.types import Platform, RichTextParseResult
-    from parsehub.utils.helpers import UA
+    from parsehub.types import AniRef, Platform, RichTextParseResult
+    from parsehub.utils.helpers import UA, match_url
 
     url, directory, limit = request.get("url", ""), Path(request.get("dir", "")), request.get("limit", 0)
     proxy = request.get("proxy")
     hub = ParseHub()
+    platform = hub.get_platform(url)
+    # ParseHub picks a link out of the string once more, which need not be all of it, and asks that one.
+    asked = match_url(url) or url
+    if not platform or platform.id != request.get("platform") or not own_host(asked, DOMAINS.get(platform.id, ())):
+        raise OtherHost
     # ParseHub fetches many files without headers of its own. Tencent is to see a browser, not httpx; others, such as
     # Weibo's picture server, refuse a browser that does not come from their own pages.
-    if hub.get_platform(url) in (Platform.WEIXIN, Platform.WEIXIN_CHANNELS):
+    if platform in (Platform.WEIXIN, Platform.WEIXIN_CHANNELS):
         httpx._client.USER_AGENT = UA
+    patch_bilibili()
     result: AnyParseResult = await hub.parse(url, proxy=proxy, cookie=request.get("cookie"))
     refs: list[AnyMediaRef] = (
         list(result.media) if isinstance(result.media, Sequence) else [result.media] if result.media else [])
@@ -360,25 +476,53 @@ async def fetch(request: Request) -> Result:
         if unit == "bytes" and total > limit:
             raise TooLarge(total)
 
+    for ref in refs:
+        # Weibo's GIFs are MP4 files, which ParseHub 2.4.15 saves as .gif and then fails to read as pictures.
+        if isinstance(ref, AniRef) and ".mp4" in ref.url:
+            ref.ext = "mp4"
+
+    gate = asyncio.Semaphore(4)  # as many files at a time as ParseHub takes
+    failed: list[str] = []
+
+    async def one(number: int, ref: AnyMediaRef) -> AnyMediaFile | str:
+        """The file, or the note that takes its place. Each is downloaded as a post of its own: ParseHub reports the
+        bytes of a single file only, gives up a whole post for one file, and can so repeat just that one."""
+        post = copy.copy(result)
+        post.media = ref
+        kind = ""
+        async with gate:
+            for attempt in range(ATTEMPTS):
+                folder = directory / f"{number:03}-{attempt}"
+                try:
+                    download = post.download(folder, callback=progress, proxy=proxy)
+                    media = (await within(download, folder, limit)).media
+                    return media[0] if isinstance(media, Sequence) else media
+                except TooLarge as error:
+                    shutil.rmtree(folder, ignore_errors=True)
+                    return too_large(cast(int, error.args[0]), limit)
+                except Exception as error:  # noqa: BLE001 - whatever it is, the rest of the post is sent
+                    shutil.rmtree(folder, ignore_errors=True)
+                    kind = type(error).__name__
+        failed.append(kind)
+        return NOT_HAD
+
+    downloaded = await asyncio.gather(*(one(number, ref) for number, ref in enumerate(refs)))
     files: list[File] = []
     shown: list[list[int | str]] = []
-    downloaded: list[AnyMediaFile] = []
-    try:
-        if refs:
-            media = (await result.download(directory, callback=progress, proxy=proxy)).media
-            downloaded = list(media) if isinstance(media, Sequence) else [media]
-    except TooLarge as error:  # known only for a post of one file
-        kept = await cover(refs[0], directory, proxy)
-        shown.append([too_large(cast(int, error.args[0]), limit), *range(len(kept))])
-        files.extend(kept)
-    for ref, item in zip(refs, downloaded):
-        prepared = prepare(item)
-        if (size := max(file["size"] for file in prepared)) > limit:
-            prepared = await cover(ref, directory, proxy)
-            note: list[int | str] = [too_large(size, limit)]
-        else:
-            note = []
-        shown.append([*note, *range(len(files), len(files) + len(prepared))])
+    for number, (ref, item) in enumerate(zip(refs, downloaded)):
+        note, prepared = item if isinstance(item, str) else "", list[File]()
+        if not isinstance(item, str):
+            try:
+                prepared = prepare(item)
+            except Exception as error:  # noqa: BLE001 - a file that cannot be read is like one that cannot be had
+                failed.append(type(error).__name__)
+                note = NOT_HAD
+            else:
+                if (size := max(file["size"] for file in prepared)) > limit:
+                    note = too_large(size, limit)
+        if note:
+            prepared = await cover(ref, directory / f"cover-{number}.jpg", proxy)
+        shown.append([*([note] if note else []), *range(len(files), len(files) + len(prepared))])
         files.extend(prepared)
     markdown = result.markdown_content if isinstance(result, RichTextParseResult) else ""
     by_url = {address: index for index, ref in enumerate(refs) for address in (ref.url, *ref.backup_urls)}
@@ -387,7 +531,7 @@ async def fetch(request: Request) -> Result:
     # Bilibili leaves a line "[图片]" in the text for each picture.
     content = "" if markdown else re.sub(r"(?m)^\[图片\]\n?", "", result.content).strip()
     blocks, fold = message(result.title, content, markdown, by_url, shown, link, platform)
-    return Result(title=result.title, url=link, blocks=blocks, fold=fold, files=files)
+    return Result(title=result.title, url=link, blocks=blocks, fold=fold, files=files, failed=failed)
 
 
 def patterns() -> list[tuple[str, str]]:
@@ -398,12 +542,31 @@ def patterns() -> list[tuple[str, str]]:
             if parser.__platform__ and parser.__match__]
 
 
+def kill_tree(pid: int) -> None:
+    """Kill the process and all it has started, also what has a session of its own, as ParseHub's yt-dlp has."""
+    children: dict[int, list[int]] = {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            parent = int(stat.read_text().rsplit(")", 1)[1].split()[1])
+        except OSError:
+            continue
+        children.setdefault(parent, []).append(int(stat.parent.name))
+    found = [pid]
+    for process in found:
+        found.extend(children.get(process, []))
+    for process in reversed(found):  # the process itself last: it may be the caller
+        try:
+            os.kill(process, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def end_with_parent(pipe: Callable[[], str]) -> None:
     """The middleware holds our stdin open. If EFB is killed, stop with all that was started here."""
 
     def watch() -> None:
         pipe()
-        os.killpg(0, signal.SIGKILL)
+        kill_tree(os.getpid())
 
     threading.Thread(target=watch, daemon=True).start()
 

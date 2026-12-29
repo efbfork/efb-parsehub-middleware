@@ -335,7 +335,7 @@ dev = [
 [[package]]
 name = "efb-telegram-master"
 version = "2.3.1"
-source = { git = "https://github.com/Ovler-Young/efb-telegram-master?branch=dev#aafccbd7f8188552846daccc5f71b52f549c9e47" }
+source = { git = "https://github.com/Ovler-Young/efb-telegram-master?branch=dev#09e5398b9b90d4bf52b78978b8c2071e7be18195" }
 dependencies = [
     { name = "audioop-lts", marker = "python_full_version >= '3.13'" },
     { name = "bullet" },

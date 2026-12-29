@@ -5,7 +5,7 @@ ParseHub knows is fetched in the background by ``fetch.py``, in a process and Py
 post is handed to ETM's queue as a message of its own.
 
 For each link there is a small file in ``jobs/`` from the moment the message passes until ETM's queue has the post, so
-that a restart loses none. It holds ids and the address.
+that a restart loses none. It holds ids, the address, the sender's name, and how much of the post ETM has.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import subprocess
 import threading
 import time
 from contextlib import ExitStack
+from html import unescape
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
 
@@ -28,7 +29,13 @@ from efb_telegram_master.bot_manager import QueuedDbLogContext
 from efb_telegram_master.db import database
 from efb_telegram_master.db_runtime import connection_scope
 from efb_telegram_master.message import ETMMsg
-from efb_telegram_master.outbound import RICH_MEDIA_KEY, QueuePersistenceError, QueueRequest, SchedulerStoppedError
+from efb_telegram_master.outbound import (
+    RICH_MEDIA_KEY,
+    RICH_MEDIA_TAGS,
+    QueuePersistenceError,
+    QueueRequest,
+    SchedulerStoppedError,
+)
 from efb_telegram_master.utils import chat_id_to_str
 from ehforwarderbot import Message, MsgType, coordinator, utils
 from ehforwarderbot.chat import SelfChatMember
@@ -41,7 +48,7 @@ from ruamel.yaml import YAML
 from telegram import InputFile, InputMedia, InputMediaAnimation, InputMediaDocument, InputMediaPhoto, InputMediaVideo
 from uv import find_uv_bin
 
-from .fetch import File, Result
+from .fetch import DOMAINS, File, Result, html_bytes, kill_tree, own_host, sizes
 
 if TYPE_CHECKING:
     from efb_telegram_master import TelegramChannel
@@ -55,11 +62,18 @@ FETCH = Path(__file__).with_name("fetch.py")
 # Printable ASCII without < > and ": a link in Chinese text ends where the Chinese starts.
 LINK = re.compile(r"https?://[!#-;=?-~]+")
 TRAILING = ".,;:!?)]}'"
-# Telegram's limits for one rich message; 5 is the number of uploaded GIFs that ETM found it always takes. The text's limit
-# is in bytes of UTF-8: a message of Chinese text somewhat over it is cut without an error.
-MAX_FILES, MAX_BYTES, MAX_BLOCKS, MAX_ANIMATIONS = 50, 32768, 500, 5
+# Telegram's limits for one rich message. More than 32,768 characters of visible text are refused. HTML over 34,996 bytes,
+# as ETM sends it with every tag and address, is cut without an error and the files after the cut are lost. 5 is the
+# number of uploaded GIFs that ETM found it always takes.
+MAX_FILES, MAX_CHARS, MAX_BYTES, MAX_BLOCKS, MAX_ANIMATIONS = 50, 32768, 34996, 500, 5
+TAG = re.compile(r"<[^>]*>")
+MEDIA = {"photo": InputMediaPhoto, "video": InputMediaVideo, "animation": InputMediaAnimation,
+         "document": InputMediaDocument}
 FOLD = ("<blockquote expandable>", "</blockquote>")
 BLOCK_TAG = re.compile(r"<(?:li|tr|p|h[1-6]|blockquote|pre|table|ul|ol)\b")
+# How a fetch ends when the service is being stopped, from uv or from nice. Another signal is a crash or the kernel
+# taking memory back, which the same post would bring again after every start.
+STOPPED = (-signal.SIGTERM, -signal.SIGINT, 128 + signal.SIGTERM, 128 + signal.SIGINT)
 CHECK = 30  # seconds between two looks at a running fetch
 # A fetch whose folder has not changed for this long hangs: ParseHub's own requests give up within seconds, and a large
 # download or conversion writes all the time.
@@ -74,7 +88,11 @@ class Job(TypedDict):
     message: str
     author: str
     own: bool  # the author is the user
+    name: str  # the author's name and alias, for a chat that does not list them after a restart
+    alias: str | None
     url: str
+    sent: int  # how many messages of the post ETM's queue has
+    last: int | None  # the queue row of the last of them
 
 
 class Interrupted(Exception):
@@ -90,13 +108,18 @@ def links(message: Message) -> list[str]:
     return list(dict.fromkeys(found))
 
 
+def save(path: Path, job: Job) -> None:
+    path.with_suffix(".tmp").write_text(json.dumps(job), "utf-8")
+    path.with_suffix(".tmp").replace(path)
+
+
 def pack(blocks: list[str | int], fold: tuple[int, int] | None, files: list[File],
          max_bytes: int) -> list[tuple[str, list[File]]]:
     """The post as messages: the HTML of each, with a slot for each of its files, and these files."""
     parts: list[tuple[str, list[File]]] = []
     pieces: list[tuple[str, bool]] = []  # each with whether it is folded
     used: list[File] = []
-    text = count = size = animations = 0
+    text = chars = count = size = animations = 0
 
     def close() -> None:
         html, folding = "", False
@@ -111,19 +134,25 @@ def pack(blocks: list[str | int], fold: tuple[int, int] | None, files: list[File
     for position, block in enumerate(blocks):
         file = None if isinstance(block, str) else files[block]
         piece = block if isinstance(block, str) else "<tg-media/>"
-        length = len(piece.encode()) if file is None else 0
+        if file is None:
+            length, shown = html_bytes(piece), len(unescape(TAG.sub("", piece.replace("<br>", "\n"))))
+        else:  # the tag ETM puts into the slot, and at most a collage around it
+            tag = RICH_MEDIA_TAGS[MEDIA[file["kind"]]].format(MAX_FILES - 1)
+            length, shown = len(tag) + len("<tg-collage></tg-collage>"), 0
         number = 1 if file else max(1, len(BLOCK_TAG.findall(piece)))
         animation = 1 if file and file["kind"] == "animation" else 0
         bytes_ = file["size"] if file else 0
-        if pieces and (text + length + len("".join(FOLD)) > MAX_BYTES or count + number >= MAX_BLOCKS
+        if pieces and (text + length + len("".join(FOLD)) > MAX_BYTES or chars + shown > MAX_CHARS
+                       or count + number >= MAX_BLOCKS
                        or len(used) + bool(file) > MAX_FILES or animations + animation > MAX_ANIMATIONS
                        or size + bytes_ > max_bytes):
             close()
-            text = count = size = animations = 0
+            text = chars = count = size = animations = 0
         pieces.append((piece, bool(fold) and fold[0] <= position < fold[1]))
         if file:
             used.append(file)
-        text, count, size, animations = text + length, count + number, size + bytes_, animations + animation
+        text, chars, count = text + length, chars + shown, count + number
+        size, animations = size + bytes_, animations + animation
     close()
     return parts
 
@@ -179,7 +208,8 @@ class ParseHubMiddleware(Middleware):
             return self._patterns
 
     def platform(self, url: str) -> str | None:
-        return next((platform for platform, pattern in self.patterns() if pattern.match(url)), None)
+        found = next((platform for platform, pattern in self.patterns() if pattern.match(url)), None)
+        return found if found and own_host(url, DOMAINS.get(found, ())) else None
 
     def process_message(self, message: Message) -> Message | None:
         if message.deliver_to is coordinator.master and not message.edit:
@@ -207,12 +237,12 @@ class ParseHubMiddleware(Middleware):
                 return  # delivered again: it was seen before the last restart
         for url in found:
             job = Job(channel=str(message.chat.module_id), chat=str(message.chat.uid), message=str(message.uid),
-                      author=str(message.author.uid), own=isinstance(message.author, SelfChatMember), url=url)
+                      author=str(message.author.uid), own=isinstance(message.author, SelfChatMember),
+                      name=message.author.name, alias=message.author.alias, url=url, sent=0, last=None)
             key = hashlib.sha256("\0".join((chat, job["message"], url)).encode()).hexdigest()[:24]
             path = self.jobs / f"{key}.json"
             if not path.exists():
-                path.with_suffix(".tmp").write_text(json.dumps(job), "utf-8")
-                path.with_suffix(".tmp").replace(path)
+                save(path, job)
                 self.start(path)
 
     def start(self, job: Path) -> None:
@@ -229,7 +259,10 @@ class ParseHubMiddleware(Middleware):
                 if "error" in result:
                     log.warning("%s: the post behind a link is not shown (%s)", platform, result["error"])
                 else:
-                    self.send(job, path.stem, cast(Result, result))
+                    if failed := cast(Result, result)["failed"]:
+                        log.warning("%s: %d files of a post could not be had (%s)", platform, len(failed),
+                                    ", ".join(sorted(set(failed))))
+                    self.send(job, path, cast(Result, result))
                     log.info("%s: a post is handed to ETM", platform)
         except Interrupted:
             log.warning("%s: a fetch was interrupted; it is made again after the next start", platform)
@@ -248,7 +281,8 @@ class ParseHubMiddleware(Middleware):
     def fetch(self, url: str, platform: str, work: Path) -> dict[str, object]:
         """Run ``fetch.py`` for the link and return its result."""
         work.mkdir(parents=True)
-        request = {**self.settings.get(platform, {}), "url": url, "dir": str(work), "limit": self.max_upload}
+        request = {**self.settings.get(platform, {}), "url": url, "platform": platform, "dir": str(work),
+                   "limit": self.max_upload}
         child = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, text=True, cwd=work, start_new_session=True,
                                  env={**self.environment, "TMPDIR": str(work)})
@@ -262,34 +296,38 @@ class ParseHubMiddleware(Middleware):
                     child.wait(CHECK)
                     break
                 except subprocess.TimeoutExpired:
-                    sizes = sorted((str(file), file.stat().st_size) for file in work.rglob("*") if file.is_file())
-                    if sizes != state:
-                        state, since = sizes, time.monotonic()
+                    seen = sizes(work)
+                    if seen != state:
+                        state, since = seen, time.monotonic()
                     elif time.monotonic() - since > STALL:
-                        os.killpg(child.pid, signal.SIGKILL)
+                        kill_tree(child.pid)
                         child.wait()
                         raise TimeoutError from None
         finally:
             child.stdin.close()
-        if child.returncode < 0 or child.returncode > 128:  # a signal, as when EFB is being stopped
+        if child.returncode in STOPPED:
             raise Interrupted
         if child.returncode:
             return {"error": f"exit {child.returncode}"}
         return cast("dict[str, object]", json.loads((work / "result.json").read_text("utf-8")))
 
-    def send(self, job: Job, key: str, result: Result) -> None:
+    def send(self, job: Job, path: Path, result: Result) -> None:
         """Hand the post to ETM's queue, where it stays until it is sent."""
         master = self.master
-        chat = master.chat_manager.get_chat(ModuleID(job["channel"]), ChatID(job["chat"]))
-        if chat is None:
-            raise LookupError("the chat is gone")
-        source = ETMMsg(uid=MessageID(job["message"]), chat=chat, author=self.author(chat, job), type=MsgType.Text,
-                        deliver_to=master)
-        with connection_scope(DB):
-            try:
-                self.enqueue(source, key, result)
-            except (SchedulerStoppedError, QueuePersistenceError) as error:
+        try:
+            with connection_scope(DB):
+                chat = master.chat_manager.get_chat(ModuleID(job["channel"]), ChatID(job["chat"]))
+                if chat is None:
+                    raise LookupError("the chat is gone")
+                source = ETMMsg(uid=MessageID(job["message"]), chat=chat, author=self.author(chat, job),
+                                type=MsgType.Text, deliver_to=master)
+                self.enqueue(source, path, job, result)
+        except Exception as error:
+            # While ETM stops, its queue and database fail in several ways.
+            if (isinstance(error, (SchedulerStoppedError, QueuePersistenceError))
+                    or getattr(master, "_stop_polling_called", False) or master.bot_manager._outbound_scheduler.stopping):
                 raise Interrupted from error
+            raise
 
     @staticmethod
     def author(chat: ETMChatType, job: Job) -> ETMChatMember:
@@ -298,9 +336,10 @@ class ParseHubMiddleware(Middleware):
         for member in chat.members:
             if member.uid == job["author"]:
                 return member
-        return chat.add_member(name=job["author"], uid=ChatID(job["author"]))
+        # ETM keeps the member as it is given here, so with the name the message came with.
+        return chat.add_member(name=job["name"], alias=job["alias"], uid=ChatID(job["author"]))
 
-    def enqueue(self, source: Message, key: str, result: Result) -> None:
+    def enqueue(self, source: Message, path: Path, job: Job, result: Result) -> None:
         master = self.master
         _header, (chat_id, thread) = master.slave_messages.get_slave_msg_dest(source)
         assert chat_id is not None  # a message always has a chat to go to
@@ -314,13 +353,14 @@ class ParseHubMiddleware(Middleware):
         except ValueError:  # several messages show it
             linked = None
         if linked:
-            reply = {"reply_to_message_id": int(str(linked[0].master_msg_id).split(".")[1]),
+            reply = {"reply_to_message_id": int(linked[0].master_msg_id.split(".")[1]),
                      "allow_sending_without_reply": True}
 
-        previous: int | None = None
         for number, (text, files) in enumerate(pack(result["blocks"], result["fold"], result["files"], self.max_upload)):
+            if number < job["sent"]:
+                continue  # ETM has it from before a restart
             # ETM records the post as a message of the link's sender, so that a reply to it reaches that chat.
-            post = ETMMsg(uid=MessageID(f"{self.middleware_id}:{key}:{number}"),
+            post = ETMMsg(uid=MessageID(f"{self.middleware_id}:{path.stem}:{number}"),
                           text=f"{result['title']}\n{result['url']}".strip(), chat=source.chat, author=source.author,
                           type=MsgType.Text, deliver_to=master)
             with ExitStack() as opened:  # ETM makes its own copies of the files
@@ -342,8 +382,10 @@ class ParseHubMiddleware(Middleware):
                           "read_timeout": 120, "write_timeout": 120, "_slave_id": origin,
                           # ETM sends a low row beside its topic's others: an upload holds up no other message.
                           "_send_mode": "low"}
-                request = QueueRequest("send_message", (), kwargs, predecessor_id=previous)
-                previous = self.put(request, QueuedDbLogContext(post), (origin, int(chat_id), topic), first=not number)
+                request = QueueRequest("send_message", (), kwargs, predecessor_id=job["last"])
+                job["last"] = self.put(request, QueuedDbLogContext(post), (origin, int(chat_id), topic), first=not number)
+            job["sent"] = number + 1
+            save(path, job)
 
     def put(self, request: QueueRequest, context: QueuedDbLogContext, stream: tuple[str, int, str | None], *,
             first: bool) -> int:

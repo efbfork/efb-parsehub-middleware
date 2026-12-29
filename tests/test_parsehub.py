@@ -1,16 +1,20 @@
-"""Matching, escaping, splitting, and that a restart neither loses a post nor brings it twice."""
+"""Matching, escaping, splitting, the upload limit, and that a restart neither loses a post nor brings it twice."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
 import efb_parsehub
 import pytest
 from efb_parsehub import Interrupted, ParseHubMiddleware, links, pack
-from efb_parsehub.fetch import File, article_blocks, message, picture
+from efb_parsehub.fetch import File, TooLarge, article_blocks, message, picture, within
+from efb_telegram_master.outbound import RICH_MEDIA_TAGS
 from ehforwarderbot import coordinator
+from ehforwarderbot.chat import GroupChat
 from ehforwarderbot.message import LinkAttribute
 from PIL import Image
 
@@ -96,6 +100,22 @@ def test_pack_folds_each_part_of_a_long_article() -> None:
     assert [len(html.encode()) <= 32768 for html, _ in pack(chinese, None, [], 10)] == [True, True]
 
 
+def test_pack_counts_the_html_as_etm_sends_it() -> None:
+    def sent(html: str, kind: str) -> str:  # what ETM makes of it
+        tag = RICH_MEDIA_TAGS[efb_parsehub.MEDIA[kind]]
+        for number in range(html.count("<tg-media/>")):
+            html = html.replace("<tg-media/>", tag.format(number), 1)
+        return f"<tg-collage>{html}</tg-collage>".replace("\n", "<br/>")
+
+    files = [photo(kind="document") for _ in range(50)]
+    text = ["<p>" + "长" * 3600 + "</p>", "<pre>" + "x\n" * 1000 + "</pre>"]  # about 33,000 bytes queued
+    parts = pack([*text * 2, *range(50)], None, files, 10**9)
+    assert len(parts) > 1 and all(len(sent(html, "document").encode()) <= 34996 for html, _ in parts)
+    assert sum(len(used) for _, used in parts) == 50
+    ascii_text = ["<p>" + "a" * 11000 + "</p>"] * 3  # 33,000 characters in fewer bytes than the limit
+    assert [html.count("<p>") for html, _ in pack(ascii_text, None, [], 10)] == [2, 1]
+
+
 class Database:
     """ETM's message log, with the messages that reached Telegram before."""
 
@@ -120,7 +140,7 @@ def channel(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
 def arriving(master: SimpleNamespace, uid: str = "1") -> SimpleNamespace:
     chat = SimpleNamespace(module_id="slave", uid="chat", module_name="s", name="c", alias=None)
     return SimpleNamespace(uid=uid, text="https://x.com/a/status/1", attributes=None, chat=chat, edit=False,
-                           author=SimpleNamespace(uid="friend"), deliver_to=master)
+                           author=SimpleNamespace(uid="friend", name="Friend", alias="F"), deliver_to=master)
 
 
 def test_a_link_survives_a_restart_and_comes_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -179,3 +199,94 @@ def test_pictures_stay_photos_within_telegrams_bounds(tmp_path: Path) -> None:
     pieces = shown(1000, 7000)  # a long screenshot, readable in pieces that overlap
     assert [kind for kind, _, _ in pieces] == ["photo"] * 4
     assert sum(height for _, _, height in pieces) == 7000 + 3 * 100
+
+
+def test_a_link_is_taken_only_for_a_platforms_own_host(channel: SimpleNamespace) -> None:
+    middleware = ParseHubMiddleware()
+    middleware._patterns = [(platform, re.compile(pattern)) for platform, pattern in [  # ParseHub's
+        ("xhs", r"^(http(s)?://)?.+(xiaohongshu|xhslink|rednote).(com|cn)/.+"),
+        ("youtube", r"^(http(s)?://).*youtu(be|.be)?(\.com)?/(?!(live|post))(?!@).+")]]
+    for url in ("https://www.xiaohongshu.com/explore/a1", "http://xhslink.com/a/Ab1", "https://www.rednote.com/x/y"):
+        assert middleware.platform(url) == "xhs", url
+    assert middleware.platform("https://youtu.be/abc") == "youtube"
+    for url in ("http://127.0.0.1:8000/xiaohongshu.com/explore/a1", "https://evil.com/?u=xhslink.com/a",
+                "https://xiaohongshu.com.evil.com/explore/a1", "https://evilxiaohongshu.com/explore/a1",
+                "https://xiaohongshu.com@evil.com/explore/a1", "https://evil.com\\@xiaohongshu.com/explore/a1",
+                "http://127.0.0.1/youtube.com/watch?v=1", "evil.com/xiaohongshu.com/explore/a1", "http://[x.youtu.be/a"):
+        assert middleware.platform(url) is None, url
+
+
+def test_a_download_is_given_up_once_a_file_is_over_the_limit(tmp_path: Path) -> None:
+    async def endless() -> None:  # a server that names no length
+        with (tmp_path / "video.part").open("wb") as file:
+            while True:
+                file.write(b"x" * 100)
+                file.flush()
+                await asyncio.sleep(0.05)
+
+    async def short() -> str:
+        return "done"
+
+    async def run() -> str:
+        with pytest.raises(TooLarge):
+            await within(endless(), tmp_path, 1000)
+        size = (tmp_path / "video.part").stat().st_size
+        await asyncio.sleep(0.2)
+        assert (tmp_path / "video.part").stat().st_size == size  # the download is no longer running
+        return await within(short(), tmp_path / "other", 1000)
+
+    assert asyncio.run(asyncio.wait_for(run(), 20)) == "done"
+
+
+def test_a_resumed_job_keeps_the_senders_name(monkeypatch: pytest.MonkeyPatch, channel: SimpleNamespace) -> None:
+    started: list[Path] = []
+    monkeypatch.setattr(ParseHubMiddleware, "start", lambda self, job: started.append(job))
+    monkeypatch.setattr(efb_parsehub, "chat_id_to_str", lambda chat: "slave chat")
+    ParseHubMiddleware().process_message(arriving(channel))
+    chat = GroupChat(module_id="slave", module_name="s", channel_emoji="e", uid="chat")  # the member is not listed
+    author = ParseHubMiddleware.author(chat, json.loads(started[0].read_text()))
+    assert (author.uid, author.name, author.alias) == ("friend", "Friend", "F")
+
+
+def test_a_restart_in_the_hand_over_queues_no_part_twice(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                         channel: SimpleNamespace) -> None:
+    channel.slave_messages.get_slave_msg_dest = lambda message: ("", (1, None))
+    channel.db.resolve_source_member = lambda *args: None
+    channel.bot_manager = SimpleNamespace(_local_mode=False)
+    monkeypatch.setattr(efb_parsehub, "chat_id_to_str", lambda chat: "slave chat")
+    middleware = ParseHubMiddleware()
+    path = tmp_path / "jobs" / "k.json"
+    job = {"sent": 0, "last": None}
+    result = {"title": "t", "url": "u", "fold": None, "files": [], "failed": [], "blocks": ["<p>" + "x" * 20000 + "</p>"] * 3}
+    queued: list[tuple[str, int | None]] = []
+
+    def put(request: object, context: object, stream: object, *, first: bool) -> int:
+        if len(queued) == stops_at:
+            raise Interrupted
+        queued.append((context.etm_msg.uid, request.predecessor_id))
+        return 100 + len(queued)
+
+    monkeypatch.setattr(middleware, "put", put)
+    source = SimpleNamespace(uid="1", chat=arriving(channel).chat, author=arriving(channel).author)
+    stops_at = 2
+    with pytest.raises(Interrupted):
+        middleware.enqueue(source, path, job, result)
+    stops_at = 9
+    middleware.enqueue(source, path, json.loads(path.read_text()), result)
+    assert queued == [("parsehub.preview:k:0", None), ("parsehub.preview:k:1", 101), ("parsehub.preview:k:2", 102)]
+
+
+def test_only_a_stop_of_the_service_keeps_the_job(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                  channel: SimpleNamespace) -> None:
+    channel.bot_manager = SimpleNamespace(_local_mode=False)
+    middleware = ParseHubMiddleware()
+
+    def ends(signal: str) -> object:
+        middleware.command = ["sh", "-c", f"read line; kill -{signal} $$"]
+        return middleware.fetch("u", "twitter", tmp_path / "work" / signal)
+
+    for signal in ("TERM", "INT"):
+        with pytest.raises(Interrupted):
+            ends(signal)
+    for signal in ("KILL", "SEGV"):  # out of memory, a crash: the same post would do it again
+        assert "error" in ends(signal)

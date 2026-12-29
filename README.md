@@ -5,17 +5,21 @@ EFB middleware that shows the post behind a shared link as a Telegram rich messa
 read with [ParseHub](https://github.com/z-mio/ParseHub), which knows Bilibili, Xiaohongshu, Weibo, Zhihu, Douyin, X,
 YouTube, WeChat articles and others.
 
-When a message from QQ, WeChat or another slave channel holds such a link, the message itself goes to Telegram as
-usual. The post follows it in the same chat or topic:
+When a message from QQ, WeChat or another slave channel holds a link to one of these platforms' own domains, the message
+itself goes to Telegram as usual. The post follows it in the same chat or topic:
 
 - The title in bold, the text (a long one folded), pictures and videos, and a link to the source. An article keeps its
   pictures in their places.
 - It is a message of its own. Text aggregation and pictures in a row never merge anything into it. It replies to the
   message with the link if ETM has sent that one by then, and it makes no sound.
-- A post too long or too large for one Telegram message continues in the next: at most 32,768 bytes of text, 50 files
-  and 5 GIFs each, and the upload limit of your Bot API server.
-- A file over the upload limit (50 MB, or 2000 MB with `local_tdlib_api`) is left out, with a note and, for a video,
-  its cover. Pictures too large for Telegram are shrunk, very long screenshots cut into pieces.
+- A post too long or too large for one Telegram message continues in the next. Each holds at most 32,768 characters of
+  text, 34,996 bytes of HTML with its tags and addresses (about 11,600 Chinese characters), 500 blocks, 50 files and
+  5 GIFs, and no more bytes of files than your Bot API server takes.
+- A file over the upload limit (50 MB, or 2000 MB with `local_tdlib_api`) is left out, with a note and, where there is
+  one, its cover. The same goes for a file that cannot be downloaded after several attempts. The rest of the post is
+  sent.
+- Pictures too large for Telegram are shrunk, very long screenshots cut into pieces. A picture over 200 megapixels is
+  sent as a file.
 - A link that cannot be read leaves nothing in the chat, only a line in the log.
 - A muted chat gets no post. Edited messages and links you send from Telegram are left alone. A WeChat article card
   is left to [mp-instantview](https://github.com/efbfork/efb-mp-instantview-middleware).
@@ -47,12 +51,20 @@ each link. uv fetches Python 3.12 and the packages the first time EFB starts wit
 
 ## Configure
 
-Nothing is required. For a platform that needs a cookie or a proxy, add it under its ParseHub id to
-`<EFB data>/profiles/<profile>/parsehub.preview/config.yaml`:
+Nothing is required, but some platforms give no posts without settings:
+
+- Zhihu needs the cookie of a signed-in account, with `d_c0` in it.
+- WeChat Channels needs a cookie of [yuanbao.tencent.com](https://yuanbao.tencent.com).
+- YouTube refuses the addresses of many servers ("Sign in to confirm you're not a bot"). A proxy or a cookie gets past
+  that.
+
+Add them under the platform's ParseHub id to `<EFB data>/profiles/<profile>/parsehub.preview/config.yaml`:
 
 ```yaml
 zhihu:
-  cookie: "z_c0=..."
+  cookie: "d_c0=...; z_c0=..."
+weixin_channels:
+  cookie: "..."
 youtube:
   proxy: "http://127.0.0.1:7890"
 ```
@@ -73,4 +85,6 @@ uv run pyrefly check efb_parsehub/fetch.py --python-interpreter-path "$(uv pytho
 ```
 
 To move to another ParseHub version, change it in the header of `fetch.py` and run
-`uv lock --script efb_parsehub/fetch.py`.
+`uv lock --script efb_parsehub/fetch.py`. Then check the two places in `fetch.py` that make up for faults in this
+version (Bilibili videos and Weibo GIFs), and give a platform it adds its domains in `DOMAINS`; without them its links
+are not taken.
