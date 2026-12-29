@@ -12,6 +12,7 @@ given: the message as blocks of Telegram's rich HTML, and the files these blocks
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import html
 import json
@@ -441,10 +442,21 @@ def patch_bilibili() -> None:
 
     info = BiliAPI.get_video_info
 
-    async def with_buvid(api: BiliAPI, url: str) -> object:
+    async def once(api: BiliAPI, url: str) -> object:
         b3, b4 = await api.get_buvid()
         api._get_client().cookies.update({"buvid3": b3, "buvid4": b4})
         return await info(api, url)
+
+    async def with_buvid(api: BiliAPI, url: str) -> object:
+        # Now and then the answer is 412 with them too, and the next request, with new ones, passes.
+        for _ in range(ATTEMPTS - 1):
+            try:
+                return await once(api, url)
+            except Exception as error:  # noqa: BLE001 - ParseHub raises a plain Exception for it
+                if "风控" not in str(error):
+                    raise
+                await api.aclose()
+        return await once(api, url)
 
     setattr(BiliAPI, "get_video_info", with_buvid)  # noqa: B010 - the method is replaced on purpose
 
@@ -572,6 +584,9 @@ def end_with_parent(pipe: Callable[[], str]) -> None:
 
 
 def main() -> None:
+    # Out of memory, the kernel is to take this process or one it starts, which inherit the score, and not EFB.
+    with contextlib.suppress(OSError):  # there is no /proc outside Linux
+        Path("/proc/self/oom_score_adj").write_text("1000")
     if sys.argv[1:] == ["platforms"]:
         print(json.dumps(patterns()))
         return
