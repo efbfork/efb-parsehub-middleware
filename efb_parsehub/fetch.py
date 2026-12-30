@@ -25,7 +25,7 @@ import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
@@ -78,7 +78,6 @@ NOT_HAD = "文件下载失败"
 # Downloads of one file before the post goes without it. Each is already up to four requests by ParseHub's own retries,
 # and from kr_arm Xiaohongshu's picture server has broken all of them for a file that came a moment later.
 ATTEMPTS = 3
-T = TypeVar("T")
 # ParseHub's patterns mostly ask for a platform's name anywhere in an address, and what it then requests gets that
 # platform's cookie. So the host has to be the platform's own: one of these names, or under one.
 DOMAINS = {
@@ -412,7 +411,7 @@ def sizes(directory: Path) -> list[tuple[str, int]]:
     return sorted(found)
 
 
-async def within(download: Awaitable[T], directory: Path, limit: int) -> T:
+async def within[T](download: Awaitable[T], directory: Path, limit: int) -> T:
     """``download``, given up as soon as a file under ``directory`` is over the limit. ParseHub counts no bytes for
     yt-dlp's files, and a response need not say its length."""
     task = asyncio.ensure_future(download)

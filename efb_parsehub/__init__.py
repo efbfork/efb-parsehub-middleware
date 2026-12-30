@@ -23,7 +23,7 @@ import time
 from contextlib import ExitStack
 from html import unescape
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, cast, override
 
 from efb_telegram_master.bot_manager import QueuedDbLogContext
 from efb_telegram_master.db import database
@@ -211,6 +211,7 @@ class ParseHubMiddleware(Middleware):
         found = next((platform for platform, pattern in self.patterns() if pattern.match(url)), None)
         return found if found and own_host(url, DOMAINS.get(found, ())) else None
 
+    @override
     def process_message(self, message: Message) -> Message | None:
         if message.deliver_to is coordinator.master and not message.edit:
             try:
@@ -219,6 +220,7 @@ class ParseHubMiddleware(Middleware):
                 log.exception("A message's links could not be noted")
         return message
 
+    @override
     def process_status(self, status: Status) -> Status | None:
         # The remote chat does not have the post, so there is nothing to remove there. ETM then only marks it removed.
         if isinstance(status, MessageRemoval) and str(status.message.uid).startswith(f"{self.middleware_id}:"):
