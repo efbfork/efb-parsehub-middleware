@@ -38,7 +38,7 @@ efb_parsehub = ["fetch.py.lock"]
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py312"
 
 [tool.pyrefly]
 python-version = "3.12"
