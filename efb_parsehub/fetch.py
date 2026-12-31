@@ -24,12 +24,14 @@ import subprocess
 import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterator, Sequence
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING, Any, TypedDict, cast
+from urllib.parse import parse_qs, urlsplit
 
 if TYPE_CHECKING:
     from bs4.element import PageElement, Tag
+    from parsehub.provider_api.bilibili import BiliImage
     from parsehub.types import AnyMediaFile, AnyMediaRef, AnyParseResult
 
 
@@ -302,6 +304,204 @@ def message(title: str, content: str, article: str, refs: dict[str, int], files:
     return blocks, fold
 
 
+# Bilibili's posts look as github.com/simonsmh/telegram-bili-feed-helper sends them: the files, the title as a link, the
+# author, and what Bilibili says about the post and its pinned comment, each folded.
+BEIJING = timezone(timedelta(hours=8))  # the time Bilibili's own pages show
+
+
+class Card(TypedDict):
+    link: str
+    label: str  # the words of the link
+    description: str  # of a video, above its author
+    name: str  # the author's
+    mid: int
+    title: str  # of a dynamic
+    text: str  # what stands under the author
+    video: tuple[str, str] | None  # the address and title of the video that a dynamic is about
+    comments: tuple[int, int]  # the oid and type of the comment area
+
+
+def wan(number: int) -> str:
+    return f"{number / 10000:.2f}万" if number >= 10000 else str(number)
+
+
+def date(timestamp: int) -> str:
+    return datetime.fromtimestamp(timestamp, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def video_card(view: dict[str, Any], url: str) -> Card:
+    """``view`` is a video as Bilibili's API gives it."""
+    pages, stat = len(view.get("pages") or []), view.get("stat") or {}
+    asked = parse_qs(urlsplit(url).query).get("p", ["1"])[0]
+    page = int(asked) if asked.isdigit() and 1 <= int(asked) <= pages else 1
+    lines = ["发布视频" + "".join(f"-{view[key]}" for key in ("tname", "tname_v2") if view.get(key))]
+    if pages > 1:
+        lines.append(f"第{page}P/共{pages}P")
+    if stat.get("now_rank"):
+        lines.append(f"当前排行榜第{stat['now_rank']}位")
+    elif stat.get("his_rank"):
+        lines.append(f"历史排行榜第{stat['his_rank']}位")
+    for counts in ((("播放量", "view"), ("弹幕", "danmaku"), ("评论", "reply")),
+                   (("点赞", "like"), ("投币", "coin"), ("收藏", "favorite"), ("转发", "share"))):
+        lines.append(" ".join(f"{word}:{wan(stat.get(key, 0))}" for word, key in counts))
+    published, uploaded = view.get("pubdate"), view.get("ctime")
+    if published:
+        lines.append(f"发布日期:{date(published)}")
+    if uploaded and uploaded != published:
+        lines.append(f"上传日期:{date(uploaded)}")
+    description = (view.get("desc") or view.get("dynamic") or "").strip()
+    part = f"?p={page}" if page > 1 else ""
+    return Card(link=f"https://www.bilibili.com/video/{view['bvid']}{part}", label=view["title"],
+                description="" if description == "-" else description, name=view["owner"]["name"],
+                mid=view["owner"]["mid"], title="", text="\n".join(lines), video=None, comments=(view["aid"], 1))
+
+
+def video_of(modules: dict[str, Any]) -> tuple[str, str] | None:
+    """The address and title of the video that a dynamic is about."""
+    video = (modules["module_dynamic"].get("major") or {}).get("archive")
+    return (f"https://www.bilibili.com/video/{video['bvid']}", video["title"]) if video else None
+
+
+def dynamic_card(item: dict[str, Any], title: str, content: str) -> Card:
+    """``item`` is a dynamic as Bilibili's API gives it; ``title`` and ``content`` are what ParseHub read in it."""
+    modules = item["modules"]
+    author, stat = modules["module_author"], modules.get("module_stat") or {}
+    counts = " ".join(f"{word}:{wan((stat.get(key) or {}).get('count', 0))}"
+                      for word, key in (("转发", "forward"), ("评论", "comment"), ("点赞", "like")))
+    video = video_of(modules)
+    return Card(link=f"https://t.bilibili.com/{item['id_str']}", label=f"{author['name']}的动态", description="",
+                name=author["name"], mid=author["mid"], title="" if video else title,  # the video's link has it
+                text=f"{content}\n{counts}".strip(), video=video,
+                comments=(int(item["basic"]["comment_id_str"]), item["basic"]["comment_type"]))
+
+
+def music_card(music: dict[str, Any]) -> Card:
+    return Card(link=f"https://www.bilibili.com/audio/au{music['id']}", label=music["title"], description="",
+                name=music["uname"], mid=music["uid"], title="", text=(music.get("intro") or "").strip(),
+                video=None, comments=(music["id"], 14))
+
+
+def folded(text: str) -> list[str]:
+    return [paragraph(piece, "blockquote expandable") for piece in chunks(text)] if text else []
+
+
+def user_link(name: str, mid: int) -> str:
+    return f'<a href="https://space.bilibili.com/{mid}">@{escape(name)}</a>'
+
+
+def said_by(mark: str, name: str, mid: int, text: str) -> list[str]:
+    """Another one's words, folded, after their name."""
+    first, *rest = chunks(text)
+    lines = escape(first).replace("\n", "<br>")
+    return [f"<blockquote expandable>{escape(mark)}{user_link(name, mid)}:<br>{lines}</blockquote>",
+            *(block for piece in rest for block in folded(piece))]
+
+
+class Forwarded(TypedDict):
+    said: tuple[str, int, str]  # a name, the user's number and what they wrote
+    video: tuple[str, str] | None  # its address and title, if it is a video that is forwarded
+
+
+def link_line(link: str, label: str) -> str:
+    return f'<p><a href="{html.escape(link)}">{escape(label)}</a></p>'
+
+
+def card_blocks(card: Card, files: list[list[int | str]], forwarded: Forwarded | None,
+                pinned: tuple[str, int, str] | None) -> list[str | int]:
+    """The message. ``pinned`` is a name, the user's number and what they wrote."""
+    blocks: list[str | int] = [paragraph(item) if isinstance(item, str) else item for refs in files for item in refs]
+    blocks.append(link_line(card["link"], card["label"]))
+    blocks.extend(folded(card["description"]))
+    blocks.append(f"<p>{user_link(card['name'], card['mid'])}:</p>")
+    if card["title"]:
+        blocks.append(f"<p><b>{escape(card['title'])}</b></p>")
+    blocks.extend(folded(card["text"]))
+    if card["video"]:
+        blocks.append(link_line(*card["video"]))
+    if forwarded:
+        blocks.extend(said_by("//", *forwarded["said"]))
+        if forwarded["video"]:
+            blocks.append(link_line(*forwarded["video"]))
+    if pinned:
+        blocks.extend(said_by("🔝> ", *pinned))
+    return blocks
+
+
+async def pinned_comment(oid: int, kind: int, proxy: str | None) -> tuple[str, int, str] | None:
+    """The comment pinned to the post; None if there is none or it cannot be had."""
+    from parsehub.provider_api.bilibili import BiliAPI
+
+    try:
+        async with BiliAPI(proxy=proxy) as api:
+            b3, b4 = await api.get_buvid()
+            client = api._get_client()
+            client.cookies.update({"buvid3": b3, "buvid4": b4})
+            answer = await client.get("https://api.bilibili.com/x/v2/reply/main", params={"oid": oid, "type": kind},
+                                      headers={"Referer": "https://www.bilibili.com/client"})
+            top = answer.json()["data"]["top_replies"]
+            if not top:
+                return None
+            return top[0]["member"]["uname"], int(top[0]["member"]["mid"]), top[0]["content"]["message"]
+    except Exception:  # noqa: BLE001 - the post stands without it
+        return None
+
+
+def cleaned(content: str) -> str:
+    """A post's text without the line "[图片]" that Bilibili leaves in it for each picture."""
+    return re.sub(r"(?m)^\[图片\]\n?", "", content).strip()
+
+
+def pictures(modules: dict[str, Any], images: Sequence[BiliImage]) -> list[AnyMediaRef]:
+    """The pictures that ParseHub read in a dynamic, or else the cover of the video, song, live room and so on that it is
+    about, which ParseHub drops if there are words too."""
+    from parsehub.types import ImageRef, LivePhotoRef
+
+    if images:
+        return [LivePhotoRef(url=image.url, video_url=image.live_url, width=image.width, height=image.height)
+                if image.live_url else ImageRef(url=image.url, width=image.width, height=image.height)
+                for image in images]
+    major = modules["module_dynamic"].get("major") or {}
+    body = major.get(major.get("type", "").removeprefix("MAJOR_TYPE_").lower()) or {}
+    return [ImageRef(url=body["cover"])] if body.get("cover") else []
+
+
+def forwarded_post(item: dict[str, Any]) -> tuple[Forwarded | None, list[AnyMediaRef]]:
+    """What a dynamic forwards, of which ParseHub reads nothing, and its pictures."""
+    from parsehub.parsers.parser.bilibili import BiliParse
+    from parsehub.provider_api.bilibili import BiliDynamic
+
+    if not (original := item.get("orig")):
+        return None, []
+    try:
+        post = BiliDynamic.parse({"item": original})
+        modules = original["modules"]
+        author, video = modules["module_author"], video_of(modules)
+        # For a video without words of its own ParseHub gives the video's title, which the link shows.
+        title = "" if video and post.title == video[1] else post.title
+        words = "\n".join(part for part in (title, cleaned(BiliParse.hashtag_handler(post.content or ""))) if part)
+        forwarded = Forwarded(said=(author["name"], author["mid"], words), video=video)
+    except Exception:  # noqa: BLE001 - it is deleted or of a kind ParseHub does not read
+        return None, []
+    return forwarded, pictures(modules, post.images or [])
+
+
+def bilibili_post(seen: dict[str, Any], url: str, title: str, content: str, refs: list[AnyMediaRef],
+                  ) -> tuple[Card | None, Forwarded | None]:
+    """The card of a Bilibili post and what it forwards, from what Bilibili answered ParseHub. Pictures that the post
+    shows and ParseHub left out are added to ``refs``. No card for a post that was read another way (yt-dlp)."""
+    if view := seen.get("video"):
+        return video_card(view, url), None
+    if music := seen.get("music"):
+        return music_card(music), None
+    if not (item := seen.get("dynamic")):
+        return None, None
+    if not refs:
+        refs.extend(pictures(item["modules"], []))
+    forwarded, added = forwarded_post(item)
+    refs.extend(added)
+    return dynamic_card(item, title, content), forwarded
+
+
 def ffmpeg(source: Path, target: Path, *options: str) -> bool:
     command = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(source), *options, str(target)]
     return subprocess.run(command, check=False, stderr=subprocess.DEVNULL).returncode == 0 and target.stat().st_size > 0
@@ -435,18 +635,23 @@ async def cover(ref: AnyMediaRef, target: Path, proxy: str | None) -> list[File]
         return []
 
 
-def patch_bilibili() -> None:
-    """Bilibili answers for a video with 412 to a client without the buvid cookies, which ParseHub 2.4.15 does not send."""
-    from parsehub.provider_api.bilibili import BiliAPI
+def patch_bilibili() -> dict[str, Any]:
+    """Bilibili answers for a video with 412 to a client without the buvid cookies, which ParseHub 2.4.15 does not send.
 
-    info = BiliAPI.get_video_info
+    Also keep what Bilibili answers about the post, of which ParseHub passes on only title, text and files: the dict
+    that is returned gets it under ``video``, ``dynamic`` or ``music``.
+    """
+    from parsehub.provider_api.bilibili import BiliAPI, BiliDynamic
+
+    info, song, parse = BiliAPI.get_video_info, BiliAPI.get_music_info, BiliDynamic.parse
+    seen: dict[str, Any] = {}
 
     async def once(api: BiliAPI, url: str) -> object:
         b3, b4 = await api.get_buvid()
         api._get_client().cookies.update({"buvid3": b3, "buvid4": b4})
         return await info(api, url)
 
-    async def with_buvid(api: BiliAPI, url: str) -> object:
+    async def retried(api: BiliAPI, url: str) -> object:
         # Now and then the answer is 412 with them too, and the next request, with new ones, passes.
         for _ in range(ATTEMPTS - 1):
             try:
@@ -457,7 +662,27 @@ def patch_bilibili() -> None:
                 await api.aclose()
         return await once(api, url)
 
-    setattr(BiliAPI, "get_video_info", with_buvid)  # noqa: B010 - the method is replaced on purpose
+    async def video_info(api: BiliAPI, url: str) -> object:
+        answer = cast("dict[str, Any]", await retried(api, url))
+        if data := answer.get("data"):
+            seen["video"] = data["View"]
+        return answer
+
+    async def music_info(api: BiliAPI, url: str) -> object:
+        answer = await song(api, url)
+        if data := answer.get("data"):
+            seen["music"] = data
+        return answer
+
+    def dynamic(data: dict[str, Any]) -> BiliDynamic:
+        seen.setdefault("dynamic", data["item"])  # the first is the post, a later one what it forwards
+        return parse(data)
+
+    # The methods are replaced on purpose.
+    setattr(BiliAPI, "get_video_info", video_info)  # noqa: B010
+    setattr(BiliAPI, "get_music_info", music_info)  # noqa: B010
+    setattr(BiliDynamic, "parse", dynamic)  # noqa: B010
+    return seen
 
 
 async def fetch(request: Request) -> Result:
@@ -478,10 +703,16 @@ async def fetch(request: Request) -> Result:
     # Weibo's picture server, refuse a browser that does not come from their own pages.
     if platform in (Platform.WEIXIN, Platform.WEIXIN_CHANNELS):
         httpx._client.USER_AGENT = UA
-    patch_bilibili()
+    seen = patch_bilibili()
     result: AnyParseResult = await hub.parse(url, proxy=proxy, cookie=request.get("cookie"))
     refs: list[AnyMediaRef] = (
         list(result.media) if isinstance(result.media, Sequence) else [result.media] if result.media else [])
+    markdown = result.markdown_content if isinstance(result, RichTextParseResult) else ""
+    link = result.raw_url or url
+    content = "" if markdown else cleaned(result.content)
+    card, forwarded = None, None
+    if platform is Platform.BILIBILI:
+        card, forwarded = bilibili_post(seen, link, result.title, content, refs)
 
     async def progress(current: int, total: int, unit: str, *args: object, **kwargs: object) -> None:
         if unit == "bytes" and total > limit:
@@ -535,13 +766,14 @@ async def fetch(request: Request) -> Result:
             prepared = await cover(ref, directory / f"cover-{number}.jpg", proxy)
         shown.append([*([note] if note else []), *range(len(files), len(files) + len(prepared))])
         files.extend(prepared)
-    markdown = result.markdown_content if isinstance(result, RichTextParseResult) else ""
-    by_url = {address: index for index, ref in enumerate(refs) for address in (ref.url, *ref.backup_urls)}
-    platform = result.platform.display_name if result.platform else ""
-    link = result.raw_url or url
-    # Bilibili leaves a line "[图片]" in the text for each picture.
-    content = "" if markdown else re.sub(r"(?m)^\[图片\]\n?", "", result.content).strip()
-    blocks, fold = message(result.title, content, markdown, by_url, shown, link, platform)
+    fold = None
+    if card:
+        pinned = await pinned_comment(*card["comments"], proxy)
+        blocks = card_blocks(card, shown, forwarded, pinned)
+    else:
+        by_url = {address: index for index, ref in enumerate(refs) for address in (ref.url, *ref.backup_urls)}
+        name = result.platform.display_name if result.platform else ""
+        blocks, fold = message(result.title, content, markdown, by_url, shown, link, name)
     return Result(title=result.title, url=link, blocks=blocks, fold=fold, files=files, failed=failed)
 
 

@@ -10,6 +10,10 @@ itself goes to Telegram as usual. The post follows it in the same chat or topic:
 
 - The title in bold, the text (a long one folded), pictures and videos, and a link to the source. An article keeps its
   pictures in their places.
+- A Bilibili post looks as [telegram-bili-feed-helper](https://github.com/simonsmh/telegram-bili-feed-helper) sends it:
+  pictures or video first, then the title as a link to the post, the author, and folded blocks with the description,
+  the counts and date (in Beijing time) and the pinned comment. A forwarding dynamic has the words and pictures of what
+  it forwards.
 - It is a message of its own. Text aggregation and pictures in a row never merge anything into it. It replies to the
   message with the link if ETM has sent that one by then, and it makes no sound.
 - A post too long or too large for one Telegram message continues in the next. Each holds at most 32,768 characters of
@@ -86,5 +90,6 @@ uv run pyrefly check efb_parsehub/fetch.py --python-interpreter-path "$(uv pytho
 
 To move to another ParseHub version, change it in the header of `fetch.py` and run
 `uv lock --script efb_parsehub/fetch.py`. Then check the two places in `fetch.py` that make up for faults in this
-version (Bilibili videos and Weibo GIFs), and give a platform it adds its domains in `DOMAINS`; without them its links
+version (Bilibili videos and Weibo GIFs), and the methods of its Bilibili client whose answers
+`patch_bilibili` keeps, and give a platform it adds its domains in `DOMAINS`; without them its links
 are not taken.

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import efb_parsehub
 import pytest
 from efb_parsehub import Interrupted, ParseHubMiddleware, links, pack
-from efb_parsehub.fetch import File, TooLarge, article_blocks, message, picture, within
+from efb_parsehub.fetch import File, TooLarge, article_blocks, card_blocks, message, picture, video_card, within
 from efb_telegram_master.outbound import RICH_MEDIA_TAGS
 from ehforwarderbot import coordinator
 from ehforwarderbot.chat import GroupChat
@@ -41,6 +41,23 @@ def test_everything_from_the_post_is_escaped() -> None:
         "<p><b>&lt;i&gt;t&lt;/i&gt;</b></p>",
         '<p>a &lt;tg-media/&gt; &amp; "b"</p>',
         '<p><a href="https://x/?a=1&amp;b=&quot;">▎&lt;P&gt;</a></p>',
+    ]
+
+
+def test_a_bilibili_video_has_its_files_first_and_everything_from_it_escaped() -> None:
+    view = {"bvid": "BV1", "aid": 2, "title": "<t>", "desc": "<d>", "owner": {"name": "<n>", "mid": 3},
+            "pages": [{}, {}], "stat": {"view": 12345}, "pubdate": 1, "ctime": 1}
+    blocks = card_blocks(video_card(view, "https://www.bilibili.com/video/BV1?p=2"), [[0], ["too large"]], None,
+                         ("<c>", 4, "a\n<tg-media/>"))
+    assert blocks == [
+        0, "<p>too large</p>",
+        '<p><a href="https://www.bilibili.com/video/BV1?p=2">&lt;t&gt;</a></p>',
+        "<blockquote expandable>&lt;d&gt;</blockquote>",
+        '<p><a href="https://space.bilibili.com/3">@&lt;n&gt;</a>:</p>',
+        ("<blockquote expandable>发布视频<br>第2P/共2P<br>播放量:1.23万 弹幕:0 评论:0<br>点赞:0 投币:0 收藏:0 转发:0<br>"
+         "发布日期:1970-01-01 08:00:01</blockquote>"),
+        ('<blockquote expandable>🔝&gt; <a href="https://space.bilibili.com/4">@&lt;c&gt;</a>:<br>a<br>&lt;tg-media/&gt;'
+         "</blockquote>"),
     ]
 
 
