@@ -317,6 +317,7 @@ class Card(TypedDict):
     mid: int
     title: str  # of a dynamic
     text: str  # what stands under the author
+    video: tuple[str, str] | None  # the address and title of the video that a dynamic is about
     comments: tuple[int, int]  # the oid and type of the comment area
 
 
@@ -352,7 +353,7 @@ def video_card(view: dict[str, Any], url: str) -> Card:
     part = f"?p={page}" if page > 1 else ""
     return Card(link=f"https://www.bilibili.com/video/{view['bvid']}{part}", label=view["title"],
                 description="" if description == "-" else description, name=view["owner"]["name"],
-                mid=view["owner"]["mid"], title="", text="\n".join(lines), comments=(view["aid"], 1))
+                mid=view["owner"]["mid"], title="", text="\n".join(lines), video=None, comments=(view["aid"], 1))
 
 
 def video_of(modules: dict[str, Any]) -> tuple[str, str] | None:
@@ -367,18 +368,17 @@ def dynamic_card(item: dict[str, Any], title: str, content: str) -> Card:
     author, stat = modules["module_author"], modules.get("module_stat") or {}
     counts = " ".join(f"{word}:{wan((stat.get(key) or {}).get('count', 0))}"
                       for word, key in (("转发", "forward"), ("评论", "comment"), ("点赞", "like")))
-    link, label = f"https://t.bilibili.com/{item['id_str']}", f"{author['name']}的动态"
-    if video := video_of(modules):
-        (link, label), title = video, ""
-    return Card(link=link, label=label, description="", name=author["name"], mid=author["mid"], title=title,
-                text=f"{content}\n{counts}".strip(),
+    video = video_of(modules)
+    return Card(link=f"https://t.bilibili.com/{item['id_str']}", label=f"{author['name']}的动态", description="",
+                name=author["name"], mid=author["mid"], title="" if video else title,  # the video's link has it
+                text=f"{content}\n{counts}".strip(), video=video,
                 comments=(int(item["basic"]["comment_id_str"]), item["basic"]["comment_type"]))
 
 
 def music_card(music: dict[str, Any]) -> Card:
     return Card(link=f"https://www.bilibili.com/audio/au{music['id']}", label=music["title"], description="",
                 name=music["uname"], mid=music["uid"], title="", text=(music.get("intro") or "").strip(),
-                comments=(music["id"], 14))
+                video=None, comments=(music["id"], 14))
 
 
 def folded(text: str) -> list[str]:
@@ -416,6 +416,8 @@ def card_blocks(card: Card, files: list[list[int | str]], forwarded: Forwarded |
     if card["title"]:
         blocks.append(f"<p><b>{escape(card['title'])}</b></p>")
     blocks.extend(folded(card["text"]))
+    if card["video"]:
+        blocks.append(link_line(*card["video"]))
     if forwarded:
         blocks.extend(said_by("//", *forwarded["said"]))
         if forwarded["video"]:
@@ -444,6 +446,11 @@ async def pinned_comment(oid: int, kind: int, proxy: str | None) -> tuple[str, i
         return None
 
 
+def cleaned(content: str) -> str:
+    """A post's text without the line "[图片]" that Bilibili leaves in it for each picture."""
+    return re.sub(r"(?m)^\[图片\]\n?", "", content).strip()
+
+
 def pictures(modules: dict[str, Any], images: Sequence[BiliImage]) -> list[AnyMediaRef]:
     """The pictures that ParseHub read in a dynamic, or else the cover of the video, song, live room and so on that it is
     about, which ParseHub drops if there are words too."""
@@ -460,6 +467,7 @@ def pictures(modules: dict[str, Any], images: Sequence[BiliImage]) -> list[AnyMe
 
 def forwarded_post(item: dict[str, Any]) -> tuple[Forwarded | None, list[AnyMediaRef]]:
     """What a dynamic forwards, of which ParseHub reads nothing, and its pictures."""
+    from parsehub.parsers.parser.bilibili import BiliParse
     from parsehub.provider_api.bilibili import BiliDynamic
 
     if not (original := item.get("orig")):
@@ -470,7 +478,7 @@ def forwarded_post(item: dict[str, Any]) -> tuple[Forwarded | None, list[AnyMedi
         author, video = modules["module_author"], video_of(modules)
         # For a video without words of its own ParseHub gives the video's title, which the link shows.
         title = "" if video and post.title == video[1] else post.title
-        words = "\n".join(part for part in (title, post.content) if part)
+        words = "\n".join(part for part in (title, cleaned(BiliParse.hashtag_handler(post.content or ""))) if part)
         forwarded = Forwarded(said=(author["name"], author["mid"], words), video=video)
     except Exception:  # noqa: BLE001 - it is deleted or of a kind ParseHub does not read
         return None, []
@@ -701,8 +709,7 @@ async def fetch(request: Request) -> Result:
         list(result.media) if isinstance(result.media, Sequence) else [result.media] if result.media else [])
     markdown = result.markdown_content if isinstance(result, RichTextParseResult) else ""
     link = result.raw_url or url
-    # Bilibili leaves a line "[图片]" in the text for each picture.
-    content = "" if markdown else re.sub(r"(?m)^\[图片\]\n?", "", result.content).strip()
+    content = "" if markdown else cleaned(result.content)
     card, forwarded = None, None
     if platform is Platform.BILIBILI:
         card, forwarded = bilibili_post(seen, link, result.title, content, refs)
