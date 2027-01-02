@@ -12,7 +12,7 @@ import efb_parsehub
 import pytest
 from efb_parsehub import Interrupted, ParseHubMiddleware, links, pack
 from efb_parsehub.fetch import File, TooLarge, article_blocks, card_blocks, message, picture, video_card, within
-from efb_telegram_master.outbound import RICH_MEDIA_TAGS
+from efb_telegram_master.outbound import RICH_MEDIA_KEY, RICH_MEDIA_TAGS
 from ehforwarderbot import coordinator
 from ehforwarderbot.chat import GroupChat
 from ehforwarderbot.message import LinkAttribute
@@ -92,7 +92,7 @@ def test_long_text_is_folded_and_an_unused_file_follows() -> None:
 
 
 def photo(size: int = 1, kind: str = "photo") -> File:
-    return File(kind=kind, path="p", size=size, width=1, height=1, duration=0)
+    return File(kind=kind, path="p", size=size, width=1, height=1, duration=0, thumbnail="")
 
 
 def test_pack_continues_at_telegrams_limits() -> None:
@@ -291,6 +291,31 @@ def test_a_restart_in_the_hand_over_queues_no_part_twice(monkeypatch: pytest.Mon
     stops_at = 9
     middleware.enqueue(source, path, json.loads(path.read_text()), result)
     assert queued == [("parsehub.preview:k:0", None), ("parsehub.preview:k:1", 101), ("parsehub.preview:k:2", 102)]
+
+
+def test_a_video_goes_to_etm_with_its_cover(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                             channel: SimpleNamespace) -> None:
+    channel.slave_messages.get_slave_msg_dest = lambda message: ("", (1, None))
+    channel.db.resolve_source_member = lambda *args: None
+    channel.bot_manager = SimpleNamespace(_local_mode=False)
+    monkeypatch.setattr(efb_parsehub, "chat_id_to_str", lambda chat: "slave chat")
+    middleware = ParseHubMiddleware()
+    (tmp_path / "v.mp4").write_bytes(b"video")
+    (tmp_path / "c.jpg").write_bytes(b"cover")
+    video = File(kind="video", path=str(tmp_path / "v.mp4"), size=5, width=16, height=9, duration=1,
+                 thumbnail=str(tmp_path / "c.jpg"))
+    result = {"title": "t", "url": "u", "fold": None, "files": [video], "failed": [], "blocks": [0]}
+    sent: list[bytes] = []
+
+    def put(request: object, context: object, stream: object, *, first: bool) -> int:
+        (item,) = request.kwargs[RICH_MEDIA_KEY]
+        sent.append(item.thumbnail.input_file_content.read())  # ETM copies the file while it is open
+        return 1
+
+    monkeypatch.setattr(middleware, "put", put)
+    source = SimpleNamespace(uid="1", chat=arriving(channel).chat, author=arriving(channel).author)
+    middleware.enqueue(source, tmp_path / "jobs" / "k.json", {"sent": 0, "last": None}, result)
+    assert sent == [b"cover"]
 
 
 def test_only_a_stop_of_the_service_keeps_the_job(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
