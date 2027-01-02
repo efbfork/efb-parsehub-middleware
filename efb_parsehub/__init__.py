@@ -371,9 +371,12 @@ class ParseHubMiddleware(Middleware):
                     handle = opened.enter_context(Path(file["path"]).open("rb"))
                     upload = InputFile(handle, filename=Path(file["path"]).name, read_file_handle=False)
                     if file["kind"] == "video":  # Telegram shows a large one as a square without its shape
+                        preview = InputFile(opened.enter_context(Path(file["thumbnail"]).open("rb")),
+                                            filename="thumbnail.jpg", read_file_handle=False
+                                            ) if file["thumbnail"] else None
                         media.append(InputMediaVideo(upload, width=file["width"] or None,
                                                      height=file["height"] or None,
-                                                     duration=file["duration"] or None))
+                                                     duration=file["duration"] or None, thumbnail=preview))
                     elif file["kind"] == "animation":
                         media.append(InputMediaAnimation(upload))
                     elif file["kind"] == "document":

@@ -51,6 +51,7 @@ class File(TypedDict):
     width: int
     height: int
     duration: int
+    thumbnail: str  # the path of a video's preview, "" if the platform names none
 
 
 # A block is HTML, or the index of a file in ``files``. ``fold`` are the first and last+1 block of a long article.
@@ -510,7 +511,7 @@ def ffmpeg(source: Path, target: Path, *options: str) -> bool:
 def entry(kind: str, path: Path, width: int = 0, height: int = 0, duration: float = 0) -> File:
     # Some platforms give fractions of a second, which Telegram refuses.
     return File(kind=kind, path=str(path), size=path.stat().st_size, width=width, height=height,
-                duration=round(duration))
+                duration=round(duration), thumbnail="")
 
 
 def picture(path: Path) -> list[File]:
@@ -633,6 +634,26 @@ async def cover(ref: AnyMediaRef, target: Path, proxy: str | None) -> list[File]
         return picture(Path(await download(ref.thumb_url, target, proxy=proxy)))
     except Exception:  # noqa: BLE001 - the note stands without it
         return []
+
+
+async def thumbnail(ref: AnyMediaRef, target: Path, proxy: str | None) -> str:
+    """The platform's own cover of a video, as Telegram takes a thumbnail: a JPEG of at most 320 pixels. Without one it
+    is the video's first frame, often black, for a video over 10 MB; a smaller one Telegram reads itself. "" if there is
+    no cover or it cannot be had."""
+    from parsehub.utils.downloader import download
+    from PIL import Image
+
+    if not ref.thumb_url:
+        return ""
+    try:
+        path = Path(await download(ref.thumb_url, target, proxy=proxy))
+        with Image.open(path) as image:
+            small = image.convert("RGB")
+        small.thumbnail((320, 320))
+        small.save(path, "JPEG")
+    except Exception:  # noqa: BLE001 - the video goes without it
+        return ""
+    return str(path)
 
 
 def patch_bilibili() -> dict[str, Any]:
@@ -762,6 +783,8 @@ async def fetch(request: Request) -> Result:
             else:
                 if (size := max(file["size"] for file in prepared)) > limit:
                     note = too_large(size, limit)
+                elif prepared[0]["kind"] == "video":
+                    prepared[0]["thumbnail"] = await thumbnail(ref, directory / f"thumbnail-{number}.jpg", proxy)
         if note:
             prepared = await cover(ref, directory / f"cover-{number}.jpg", proxy)
         shown.append([*([note] if note else []), *range(len(files), len(files) + len(prepared))])

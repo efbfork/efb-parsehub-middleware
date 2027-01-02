@@ -14,6 +14,8 @@ itself goes to Telegram as usual. The post follows it in the same chat or topic:
   pictures or video first, then the title as a link to the post, the author, and folded blocks with the description,
   the counts and date (in Beijing time) and the pinned comment. A forwarding dynamic has the words and pictures of what
   it forwards.
+- A video over 10 MB has the platform's cover as its preview, with an ETM that keeps thumbnails; Telegram takes the
+  first frame of a smaller one itself.
 - It is a message of its own. Text aggregation and pictures in a row never merge anything into it. It replies to the
   message with the link if ETM has sent that one by then, and it makes no sound.
 - A post too long or too large for one Telegram message continues in the next. Each holds at most 32,768 characters of
